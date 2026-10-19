@@ -112,6 +112,8 @@
   .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:24px;background:var(--ink);color:#fff;padding:10px 18px;border-radius:99px;font-size:.9rem;opacity:0;transition:opacity .3s;pointer-events:none;z-index:9}
   .toast.show{opacity:1}
   .spinner{text-align:center;color:var(--muted);padding:30px 0}
+  .pqbar{background:#fff8e1;border:1px solid #e9c46a;border-radius:8px;padding:10px 12px;
+    font-size:.9rem;margin-bottom:10px;color:var(--ink)}
   /* office */
   .qb{display:flex;align-items:center;gap:10px;font-size:.9rem}
   .dot{width:10px;height:10px;border-radius:99px;background:var(--err)}
@@ -173,6 +175,11 @@
   .cu-body .actions{margin-top:8px}
   /* A note between two field groups needs a gap under it, not just over it. */
   .cu-body .note + .f2{margin-top:12px}
+  .pickbar{position:sticky;top:8px;z-index:5}
+  .pickrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .pickrow button{width:auto;padding:8px 14px;font-size:.9rem}
+  .pickwrap{display:inline-flex;vertical-align:middle;margin-right:8px}
+  .pickwrap input{width:20px;height:20px}
   .cu-flag{font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:99px;background:#fff3e0;color:var(--warn);border:1px solid #f3d9a4}
   .cu-orph{background:#fff3e0;border:1px solid #f3d9a4;border-radius:8px;padding:10px 12px;font-size:.9rem;margin-top:12px}
 </style>
@@ -180,6 +187,7 @@
 <body>
 <header><div><h1 id="title">Field App</h1><div class="sub" id="subtitle"></div></div><div id="hdr"></div></header>
 <div class="wrap" id="addwrap"></div>
+<div class="wrap"><div class="pqbar" id="pq" style="display:none"></div></div>
 <div class="wrap" id="app"><div class="spinner">Loading…</div></div>
 <div class="toast" id="toast"></div>
 
@@ -334,15 +342,113 @@ function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('sho
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function money(n){ return '$' + (Math.round((Number(n)||0)*100)/100).toFixed(2); }
 
-async function api(action, params){
-  const res = await fetch(API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(Object.assign({ action: action }, params))
-  });
+async function api(action, params, ms){
+  // Without a deadline a request on a weak connection hangs until the browser gives
+  // up, minutes later, and nothing can retry in the meantime. A photo gets longer
+  // than everything else because it is three orders of magnitude bigger.
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms || 30000);
+  let res;
+  try {
+    res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({ action: action }, params)),
+      signal: ac.signal
+    });
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? 'No answer — check your signal' : e.message);
+  } finally {
+    clearTimeout(timer);
+  }
   const out = await res.json();
   if (!out.ok) throw new Error(out.error || 'Request failed');
   return out.data;
+}
+
+/* ---------------- PHOTO OUTBOX ----------------
+   Photos are taken where there is no signal, so they cannot live in memory and they
+   cannot live in localStorage either - a handful of JPEGs is past its quota. They go
+   into IndexedDB, keyed to the visit they belong to, and leave when they land. */
+const PQ_DB = 'apt-photoq', PQ_STORE = 'queued';
+let pqSending = false;
+
+function pqOpen(){
+  return new Promise((resolve, reject) => {
+    const r = indexedDB.open(PQ_DB, 1);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains(PQ_STORE)) {
+        r.result.createObjectStore(PQ_STORE, { keyPath: 'uid' });
+      }
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+function pqTx(mode, fn){
+  return pqOpen().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(PQ_STORE, mode);
+    const out = fn(tx.objectStore(PQ_STORE));
+    tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : out);
+    tx.onerror = () => reject(tx.error);
+  }));
+}
+
+const pqAll = () => pqTx('readonly', st => st.getAll()).catch(() => []);
+const pqDrop = uid => pqTx('readwrite', st => st.delete(uid)).catch(() => {});
+
+/** Queue this visit's photos. Each carries its own id so a retry cannot duplicate it. */
+function pqAdd(visitId, photos){
+  return pqTx('readwrite', st => {
+    photos.forEach((p, i) => st.put({
+      uid: visitId + '-' + i + '-' + Math.random().toString(36).slice(2, 8),
+      visitId: visitId, mimeType: p.mimeType || 'image/jpeg',
+      dataBase64: p.dataBase64, queuedAt: new Date().toISOString()
+    }));
+  }).catch(() => {});
+}
+
+/**
+ * Send what is queued, oldest first, one at a time.
+ *
+ * Stops at the first failure rather than hammering a dead connection, and leaves
+ * everything in place for the next attempt. A photo whose visit has been approved can
+ * never be sent, so it is dropped instead of retrying for ever.
+ */
+async function pqFlush(){
+  if (pqSending) return;
+  pqSending = true;
+  try {
+    const items = (await pqAll()).sort((a, b) => (a.queuedAt || '').localeCompare(b.queuedAt || ''));
+    for (const it of items){
+      try {
+        await api('addVisitPhotos', { token: techToken(), visitId: it.visitId,
+          photos: [{ uid: it.uid, mimeType: it.mimeType, dataBase64: it.dataBase64 }] }, 120000);
+        await pqDrop(it.uid);
+      } catch (e) {
+        if (/approved|not found/i.test(e.message)) { await pqDrop(it.uid); continue; }
+        break;      // no signal: keep the rest and try again later
+      }
+      pqPaint();
+    }
+  } finally {
+    pqSending = false;
+    pqPaint();
+  }
+}
+
+/** The little "photos still to send" line, so a tech is never guessing. */
+async function pqPaint(){
+  const el = $('pq');
+  if (!el) return;
+  const n = (await pqAll()).length;
+  el.style.display = n ? 'block' : 'none';
+  el.innerHTML = n
+    ? `<b>${n} photo${n > 1 ? 's' : ''} still to send.</b> They go up on their own once you
+       have signal — the visits themselves are already filed.
+       <button class="linkbtn" onclick="pqFlush()">Try now</button>`
+    : '';
 }
 
 /* ---------------- TECH VIEW ---------------- */
@@ -699,6 +805,11 @@ function submitVisit(skipped){
     custChems: !!($('custChems') && $('custChems').checked)
   };
 
+  // The visit goes on its own. It is a few hundred bytes and gets through almost
+  // anything; the photos follow from the queue. Sending them together meant a weak
+  // signal took the whole visit down with the pictures - and the technician was left
+  // redoing a stop he had finished, which is how the times came out wrong.
+  const queued = state.photos.slice();
   $('submit').disabled = true; $('submit').textContent = 'Sending…';
   api('submitVisit', { token: techToken(), payload: {
       clientId: state.clientId,
@@ -709,16 +820,17 @@ function submitVisit(skipped){
       noteToCustomer: $('custnote').value,
       internalNote: $('intnote').value,
       skipped: skipped, skipReason: skipReason,
-      photos: state.photos
+      photos: []
     }})
-    .then(r => {
-      const dropped = (r && r.photosDropped) || 0;
+    .then(async r => {
+      if (queued.length && r && r.visitId) await pqAdd(r.visitId, queued);
       if (r && r.duplicate) toast('Already sent \u2014 this visit was logged once');
       else toast(skipped ? 'Logged as skipped'
-        : (dropped ? `Visit sent — ${dropped} photo(s) over the limit were not saved`
-                   : 'Visit sent to office ✓'));
+        : (queued.length ? `Visit sent ✓ — ${queued.length} photo(s) uploading`
+                         : 'Visit sent to office ✓'));
       clearDraft();
-      state.stop = null; loadRoute();
+      state.stop = null; state.photos = []; loadRoute();
+      pqPaint(); pqFlush();
     })
     .catch(e => { toast(e.message); $('submit').disabled=false; $('submit').textContent='Complete visit'; });
 }
@@ -1056,9 +1168,12 @@ function renderOffice(st){
     <button class="linkbtn" onclick="loadTechLinks(this)">Show setup links</button>
     <div id="techlinks"></div></div>`;
   if (!st.pending.length) h += '<div class="empty">No visits waiting. ✓</div>';
+  else h += '<div class="card pickbar" id="pickbar"></div>';
   st.pending.forEach((v,i) => {
     h += `<div class="card" id="v${i}">
-      <h2 style="font-size:1.05rem">${esc(v.customer)} <span class="badge">${esc(v.status)}</span></h2>
+      <h2 style="font-size:1.05rem"><label class="pickwrap"><input type="checkbox" class="pick"
+        value="${esc(v.visitId)}" onchange="renderPickBar()"></label>${esc(v.customer)}
+        <span class="badge">${esc(v.status)}</span></h2>
       <div class="meta">${esc(v.when)} · ${esc(v.tech)} · ${esc(v.address)}${
         v.editedAt ? ` · <b>edited by office ${esc(v.editedAt)}</b>` : ''}</div>
       ${v.services ? `<div class="kv"><b>Services:</b> ${esc(v.services)}</div>` : ''}
@@ -1085,6 +1200,81 @@ function renderOffice(st){
   });
   h += '<button class="btn back" onclick="loadOffice()">Refresh</button>';
   $('app').innerHTML = h;
+  renderPickBar();
+}
+
+/**
+ * The bar above the queue. Redrawn on its own so ticking a box never touches the
+ * cards - a redraw of those would close an editor someone is halfway through.
+ */
+function renderPickBar(){
+  const bar = $('pickbar');
+  if (!bar) return;
+  const n = document.querySelectorAll('.pick:checked').length;
+  const total = document.querySelectorAll('.pick').length;
+  bar.innerHTML = n
+    ? `<div class="pickrow"><b>${n} of ${total} selected</b>
+        <button class="primary" onclick="approveSelected(true,true)">Approve ${n} — invoice + email</button>
+        <button onclick="approveSelected(false,true)">Email only</button>
+        <button onclick="approveSelected(false,false)">Approve only</button>
+        <button class="linkbtn" onclick="pickAll(false)">Clear</button></div>
+       <div class="meta">Approved in batches of ${APPROVE_BATCH}, so nothing is left half-sent
+         if the connection drops. The queue reloads once at the end, not after each one.</div>
+       <div id="pickerr"></div>`
+    : `<div class="pickrow"><span class="meta">Tick the visits you have checked, then approve them together.</span>
+        <button class="linkbtn" onclick="pickAll(true)">Select all ${total}</button></div>`;
+}
+
+function pickAll(on){
+  [...document.querySelectorAll('.pick')].forEach(c => { c.checked = on; });
+  renderPickBar();
+}
+
+/** Must match APPROVE_BATCH_MAX on the server. */
+const APPROVE_BATCH = 10;
+
+/**
+ * Approve everything ticked, in server-side batches.
+ *
+ * One failure does not stop the rest - a customer with no email address is the
+ * ordinary case - so this collects every result and reports them together rather
+ * than stopping at the first and leaving the office guessing what went out.
+ */
+async function approveSelected(invoice, email){
+  const ids = [...document.querySelectorAll('.pick:checked')].map(c => c.value);
+  if (!ids.length) return;
+  const what = invoice ? 'invoice and email' : (email ? 'email' : 'no invoice, no email');
+  if (!confirm(`Approve ${ids.length} visit${ids.length > 1 ? 's' : ''}?\n\n${what}`)) return;
+
+  const bar = $('pickbar');
+  [...bar.querySelectorAll('button')].forEach(b => b.disabled = true);
+  const results = [];
+  try {
+    for (let i = 0; i < ids.length; i += APPROVE_BATCH){
+      const slice = ids.slice(i, i + APPROVE_BATCH);
+      $('pickerr').innerHTML = `<div class="meta">Approving ${i + 1}–${i + slice.length}
+        of ${ids.length}…</div>`;
+      const r = await api('approveVisits', { pin: pin, visitIds: slice,
+                                             options: { invoice: invoice, email: email } });
+      results.push(...r.results);
+    }
+  } catch (e) {
+    // Whatever already came back still happened, so report it rather than throwing
+    // the office back to a queue that no longer matches the sheet.
+    results.push({ visitId: '(request failed)', ok: false, error: e.message });
+  }
+
+  const ok = results.filter(r => r.ok);
+  const bad = results.filter(r => !r.ok);
+  const warn = ok.flatMap(r => (r.warnings || []).map(w => r.visitId + ': ' + w));
+  toast(`${ok.length} approved` + (bad.length ? `, ${bad.length} failed` : ''));
+  if (bad.length || warn.length){
+    alert([
+      bad.length ? bad.map(r => '✗ ' + r.visitId + ' — ' + r.error).join('\n') : '',
+      warn.length ? warn.map(w => '⚠ ' + w).join('\n') : ''
+    ].filter(Boolean).join('\n\n'));
+  }
+  loadOffice();
 }
 
 function approve(id, i, invoice, email){
@@ -1538,6 +1728,15 @@ if (IS_OFFICE) {
   render();
   loadPrices();
   if (state.tech) loadRoute();
+
+  /* Photos taken out of signal have to leave on their own later: when the connection
+     comes back, when the app returns to the foreground, and on a slow timer for the
+     case where the browser never fires either. */
+  pqPaint(); pqFlush();
+  window.addEventListener('online', pqFlush);
+  window.addEventListener('focus', pqFlush);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pqFlush(); });
+  setInterval(pqFlush, 60000);
 }
 </script>
 </body>
