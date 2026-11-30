@@ -5,7 +5,7 @@
 // screen instead of the app. Reported by Bradley: "couldn't get the app to load".
 // Cache-first now, with a background refresh, so the app opens instantly even with
 // no signal and picks up a new version on the next open.
-const CACHE = 'apt-shell-v2';
+const CACHE = 'apt-shell-v3';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

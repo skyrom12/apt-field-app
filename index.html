@@ -112,6 +112,8 @@
   .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:24px;background:var(--ink);color:#fff;padding:10px 18px;border-radius:99px;font-size:.9rem;opacity:0;transition:opacity .3s;pointer-events:none;z-index:9}
   .toast.show{opacity:1}
   .spinner{text-align:center;color:var(--muted);padding:30px 0}
+  .routebar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;color:var(--muted);font-size:13px}
+  .routebar .btn.back{margin-bottom:0}
   .pqbar{background:#fff8e1;border:1px solid #e9c46a;border-radius:8px;padding:10px 12px;
     font-size:.9rem;margin-bottom:10px;color:var(--ink)}
   /* office */
@@ -457,7 +459,8 @@ async function pqPaint(){
 const MAX_PHOTOS = 12;
 
 let state = { tech: readStore('apt.tech'), day: defaultDay(), route: [], stop: null, photos: [],
-              prices: [], timeIn: null, arrival: null, timer: null };
+              prices: [], timeIn: null, arrival: null, timer: null,
+              routeLoaded: false, routeAt: 0, dayDate: new Date().toDateString() };
 
 /** Phone GPS, best effort. Never blocks the visit: if the tech denies the
  *  prompt or there is no fix in 12s we carry on with the time only. */
@@ -577,7 +580,11 @@ function render(){
       '<select id="day">' + CFG.days.map(d=>`<option ${d===state.day?'selected':''}>${d}</option>`).join('') + '</select>';
   }
   if (!state.tech) { h += '<div class="spinner">Pick your name to see your route.</div>'; }
-  else if (!state.route.length) { h += '<div class="spinner">Loading route…</div>'; }
+  else if (!state.route.length) {
+    h += state.routeLoaded
+      ? '<div class="spinner">No stops on this route today.</div>' + routeBar()
+      : '<div class="spinner">Loading route…</div>';
+  }
   else {
     h += state.route.map(s => `
       <div class="stop" onclick="openStop(${s.order})">
@@ -587,20 +594,28 @@ function render(){
           : s.status==='Skipped' ? '<div class="skip">SKIPPED</div>'
           : `<a href="https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lng}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Navigate</a>`}
       </div>`).join('');
+    h += routeBar();
   }
   $('app').innerHTML = h;
   $('tech').onchange = e => { state.tech = e.target.value; writeStore('apt.tech', state.tech); loadRoute(); };
-  $('day').onchange = e => { state.day = e.target.value; loadRoute(); };
+  $('day').onchange = e => { state.day = e.target.value; state.dayDate = new Date().toDateString(); loadRoute(); };
+}
+
+/* The line under the route: when it was last checked, and a button to check now. */
+function routeBar(){
+  const at = state.routeAt ? 'Route checked ' + clockTime(new Date(state.routeAt).toISOString()) : '';
+  return '<div class="routebar"><span id="routeAt">' + at + '</span>' +
+         '<button type="button" class="btn back" onclick="refreshRoute(true)">Refresh route</button></div>';
 }
 
 let draftChecked = false;
 
 function loadRoute(){
-  state.route = []; render();
+  state.route = []; state.routeLoaded = false; render();
   if (!state.tech) return;
   api('getRoute', { tech: state.tech, day: state.day, token: techToken() })
     .then(r => {
-      state.route = r;
+      state.route = r; state.routeLoaded = true; state.routeAt = Date.now();
       // Only on the first load of a session: re-entering a stop mid-session would be
       // startling, and openStop already overwrites the draft.
       if (!draftChecked){
@@ -610,6 +625,49 @@ function loadRoute(){
       render();
     })
     .catch(e => toast(e.message));
+}
+
+/* The office changes routes during the day, and a home-screen app is rarely launched
+   fresh: the phone resumes the screen it had. Before 2026-11-30 the route was fetched
+   only at launch, on a day change and after a visit, so a tech who reopened the app
+   kept yesterday's or this morning's stops until they finished a visit (reported by
+   the APT office: "her changes are not pushing to the techs"). The route is now
+   checked again whenever the app comes back to the front, on a timer while it is on
+   screen, and on the Refresh button.
+
+   It never runs while a visit form is open - the form holds the stop being worked -
+   and it redraws only when something actually changed, so the list does not jump
+   under a thumb. A failed check leaves the route on screen as it was. */
+const ROUTE_POLL_MS = 120000;      // while the list is on screen
+const ROUTE_MIN_GAP_MS = 15000;    // resume, focus and online often fire together
+let routeBusy = false;
+
+function refreshRoute(manual){
+  if (IS_OFFICE || !state.tech || state.stop || routeBusy) return;
+  if (!manual && document.hidden) return;
+
+  /* Left open overnight, the app would still be on yesterday's day. Move to today
+     unless the tech picked a day by hand today (covering a colleague's round). */
+  const today = new Date().toDateString();
+  if (state.dayDate !== today){
+    state.dayDate = today;
+    if (state.day !== defaultDay()){ state.day = defaultDay(); loadRoute(); return; }
+  }
+  if (!manual && Date.now() - state.routeAt < ROUTE_MIN_GAP_MS) return;
+
+  const tech = state.tech, day = state.day;
+  routeBusy = true;
+  api('getRoute', { tech: tech, day: day, token: techToken() })
+    .then(r => {
+      if (state.stop || tech !== state.tech || day !== state.day) return;   // moved on meanwhile
+      const changed = JSON.stringify(r) !== JSON.stringify(state.route);
+      state.route = r; state.routeLoaded = true; state.routeAt = Date.now();
+      if (changed){ render(); if (!manual) toast('Route updated by the office'); }
+      else { const el = $('routeAt'); if (el) el.textContent = 'Route checked ' + clockTime(new Date(state.routeAt).toISOString()); }
+      if (manual) toast(changed ? 'Route updated' : 'Route is up to date');
+    })
+    .catch(e => { if (manual) toast(e.message); })
+    .then(() => { routeBusy = false; });
 }
 
 function openStop(order){
@@ -649,7 +707,7 @@ function renderForm(){
   state.prices.forEach(p => (COMMON_CHEMS.includes(p.key) ? common : more).push(p));
   common.sort((a,b)=>COMMON_CHEMS.indexOf(a.key)-COMMON_CHEMS.indexOf(b.key));
   $('app').innerHTML = `
-    <button class="btn back" onclick="state.stop=null;render()">&larr; Route</button>
+    <button class="btn back" onclick="state.stop=null;render();refreshRoute(false)">&larr; Route</button>
     <div class="card">
       <h2>${s.order}. ${esc(s.customer)}</h2><div class="addr">${esc(s.address)}</div>
       <div id="arriveBar"></div>
@@ -1661,7 +1719,16 @@ async function cuRemove(el, key){
 }
 
 /* ---------------- BOOT ---------------- */
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+if ('serviceWorker' in navigator) {
+  /* A new version of the app used to show only on the second launch after it shipped,
+     and a home-screen app is rarely launched. When a new worker takes over, reload once -
+     never with a visit form open, and never on the very first install. */
+  const hadWorker = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadWorker && !(typeof state !== 'undefined' && state.stop)) location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').catch(()=>{});
+}
 
 /* Save the draft as the technician works. Delegated from #app and attached once, so
    it survives every re-render of the form without stacking duplicate listeners.
@@ -1737,6 +1804,13 @@ if (IS_OFFICE) {
   window.addEventListener('focus', pqFlush);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pqFlush(); });
   setInterval(pqFlush, 60000);
+
+  /* Keep the route current with the office: see refreshRoute. */
+  window.addEventListener('online', () => refreshRoute(false));
+  window.addEventListener('focus', () => refreshRoute(false));
+  window.addEventListener('pageshow', () => refreshRoute(false));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRoute(false); });
+  setInterval(() => refreshRoute(false), ROUTE_POLL_MS);
 }
 </script>
 </body>
