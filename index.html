@@ -609,12 +609,15 @@ function routeBar(){
 }
 
 let draftChecked = false;
+let routeLoading = false;    // a full load is in flight; refreshRoute stays out of its way
 
 function loadRoute(){
   state.route = []; state.routeLoaded = false; render();
   if (!state.tech) return;
+  routeLoading = true;
   api('getRoute', { tech: state.tech, day: state.day, token: techToken() })
     .then(r => {
+      routeLoading = false;
       state.route = r; state.routeLoaded = true; state.routeAt = Date.now();
       // Only on the first load of a session: re-entering a stop mid-session would be
       // startling, and openStop already overwrites the draft.
@@ -624,7 +627,7 @@ function loadRoute(){
       }
       render();
     })
-    .catch(e => toast(e.message));
+    .catch(e => { routeLoading = false; toast(e.message); });
 }
 
 /* The office changes routes during the day, and a home-screen app is rarely launched
@@ -643,8 +646,10 @@ const ROUTE_MIN_GAP_MS = 15000;    // resume, focus and online often fire togeth
 let routeBusy = false;
 
 function refreshRoute(manual){
-  if (IS_OFFICE || !state.tech || state.stop || routeBusy) return;
+  if (IS_OFFICE || !state.tech || state.stop || routeBusy || routeLoading) return;
   if (!manual && document.hidden) return;
+  // The first load never landed (no signal at launch): load it properly now.
+  if (!state.routeLoaded) { loadRoute(); return; }
 
   /* Left open overnight, the app would still be on yesterday's day. Move to today
      unless the tech picked a day by hand today (covering a colleague's round). */
